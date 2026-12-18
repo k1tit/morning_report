@@ -194,16 +194,30 @@ def ensure_local_folder(local_base: Path, today: date) -> Path:
     return target
 
 
+def stamp_report_date_via_excel(path: Path, date_s: str) -> None:
+    """Set H2 via Excel COM so slicers/pivots are preserved (openpyxl strips them)."""
+    import win32com.client as win32
+
+    excel = win32.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    wb = None
+    try:
+        wb = excel.Workbooks.Open(str(path.resolve()))
+        ws = wb.ActiveSheet
+        ws.Range("H2").Value = f"Date: {date_s}"
+        wb.Save()
+    finally:
+        if wb is not None:
+            wb.Close(SaveChanges=False)
+        excel.Quit()
+
+
 def copy_and_stamp_report(src: Path, dest_dir: Path, report_day: date) -> Path:
     date_s = format_date_ru(report_day)
     dest = dest_dir / f"{NEW_CUSTOMER_PREFIX}{date_s}{src.suffix}"
     shutil.copy2(src, dest)
-
-    wb = load_workbook(dest)
-    ws = wb.active
-    ws["H2"] = f"Date: {date_s}"
-    wb.save(dest)
-    wb.close()
+    stamp_report_date_via_excel(dest, date_s)
     print(f"Saved report: {dest}")
     return dest
 
