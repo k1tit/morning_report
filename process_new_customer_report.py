@@ -5,7 +5,7 @@ import argparse
 import shutil
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date
 from pathlib import Path
 
 from openpyxl import load_workbook
@@ -18,6 +18,8 @@ XLSX_NAME = "1.XLSX"
 SHEET_NAME = "Sheet3"
 TERRITORY_HEADER = "Territory"
 BP_TERRITORY_HEADER = "BP Territory"
+CUSTOMER_HEADER = "Customer"
+CUSTOMER_FILE_NAME = "Customer.xlsx"
 SFALITE_NAME = "SFALite EXT Dummy"
 NEW_CUSTOMER_PREFIX = "New_Customer and Activation_"
 LOCAL_BASE = Path(r"C:\NEW_CUSTOMER_онлайн_________")
@@ -37,8 +39,11 @@ class LinksAnalysis:
         return "none"
 
 
-def report_date_for(today: date) -> date:
-    return today - timedelta(days=1)
+def report_stamp_for(today: date) -> str:
+    stamp = folder_name_for(today)
+    if stamp is None:
+        raise RuntimeError("Weekend: report stamp is not defined.")
+    return stamp
 
 
 def find_header_columns(ws) -> tuple[int, int]:
@@ -159,9 +164,19 @@ def pick_new_customer_file(directory: Path) -> Path:
     return matches[0]
 
 
+def today_network_dir(report_root: Path, today: date) -> Path:
+    return report_root / str(today.year) / format_date_ru(today)
+
+
 def find_network_report(report_root: Path, today: date) -> Path:
-    day_dir = report_root / str(today.year) / format_date_ru(today)
-    return pick_new_customer_file(day_dir)
+    return pick_new_customer_file(today_network_dir(report_root, today))
+
+
+def find_customer_file(report_root: Path, today: date) -> Path:
+    path = today_network_dir(report_root, today) / CUSTOMER_FILE_NAME
+    if not path.is_file():
+        raise FileNotFoundError(f"Customer file not found: {path}")
+    return path
 
 
 def find_local_report(local_base: Path) -> Path:
@@ -177,21 +192,34 @@ def ensure_local_folder(local_base: Path, today: date) -> Path:
     return target
 
 
-def _find_bp_territory_column(ws):
+def _find_header_cell(ws, header: str, scan_rows: int = 30):
     used = ws.UsedRange
     if used is None:
         return None, None
     rows = used.Rows.Count
     cols = used.Columns.Count
-    header_scan = min(rows, 30)
+    header_scan = min(rows, scan_rows)
     for r in range(1, header_scan + 1):
         for c in range(1, cols + 1):
             value = ws.Cells(r, c).Value
             if value is None:
                 continue
-            if str(value).strip() == BP_TERRITORY_HEADER:
+            if str(value).strip() == header:
                 return r, c
     return None, None
+
+
+def _count_filled_column(ws, header_row: int, col: int) -> int:
+    used = ws.UsedRange
+    last_row = used.Row + used.Rows.Count - 1
+    count = 0
+    for row in range(header_row + 1, last_row + 1):
+        value = ws.Cells(row, col).Value
+        if value is None:
+            continue
+        if str(value).strip():
+            count += 1
+    return count
 
 
 def _row_has_sfalite(ws, row: int, cols: int) -> bool:
@@ -204,11 +232,7 @@ def _row_has_sfalite(ws, row: int, cols: int) -> bool:
     return False
 
 
-def prepare_report_via_excel(
-    path: Path,
-    date_s: str,
-    sfalite_territories: set[str] | None = None,
-) -> None:
+def count_customer_rows_via_excel(path: Path) -> int:
     import win32com.client as win32
 
     excel = win32.DispatchEx("Excel.Application")
@@ -217,6 +241,49 @@ def prepare_report_via_excel(
     excel.ScreenUpdating = False
     wb = None
     try:
+        wb = excel.Workbooks.Open(str(path.resolve()), ReadOnly=True)
+        for ws in wb.Worksheets:
+            header_row, col = _find_header_cell(ws, CUSTOMER_HEADER)
+            if header_row is None or col is None:
+                continue
+            count = _count_filled_column(ws, header_row, col)
+            print(f"{path.name} / sheet '{ws.Name}': Customer rows = {count}")
+            return count
+        raise RuntimeError(f"Column '{CUSTOMER_HEADER}' not found in {path}")
+    finally:
+        if wb is not None:
+            wb.Close(SaveChanges=False)
+        excel.ScreenUpdating = True
+        excel.Quit()
+
+
+def compare_customer_counts(report_path: Path, customer_path: Path, stage: str) -> None:
+    report_count = count_customer_rows_via_excel(report_path)
+    customer_count = count_customer_rows_via_excel(customer_path)
+    print(f"Customer row check [{stage}]:")
+    print(f"  report : {report_count}  ({report_path})")
+    print(f"  control: {customer_count}  ({customer_path})")
+    if report_count == customer_count:
+        print("  OK: Customer row counts match.")
+    else:
+        diff = report_count - customer_count
+        print(f"  MISMATCH: report - control = {diff}")
+
+
+def prepare_report_via_excel(
+    path: Path,
+    date_s: str,
+    sfalite_territories: set[str] | None = None,
+) -> int:
+    import win32com.client as win32
+
+    excel = win32.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    excel.ScreenUpdating = False
+    wb = None
+    deleted = 0
+    try:
         wb = excel.Workbooks.Open(str(path.resolve()))
 
         if sfalite_territories:
@@ -224,9 +291,8 @@ def prepare_report_via_excel(
             print(
                 f"Filter BP Territory in report for: {', '.join(sorted(territories))}"
             )
-            deleted = 0
             for ws in wb.Worksheets:
-                header_row, bp_col = _find_bp_territory_column(ws)
+                header_row, bp_col = _find_header_cell(ws, BP_TERRITORY_HEADER)
                 if header_row is None or bp_col is None:
                     continue
                 used = ws.UsedRange
@@ -257,19 +323,31 @@ def prepare_report_via_excel(
             wb.Close(SaveChanges=False)
         excel.ScreenUpdating = True
         excel.Quit()
+    return deleted
 
 
 def copy_and_prepare_report(
     src: Path,
     dest_dir: Path,
-    report_day: date,
+    date_s: str,
+    customer_file: Path | None = None,
     sfalite_territories: set[str] | None = None,
 ) -> Path:
-    date_s = format_date_ru(report_day)
     dest = dest_dir / f"{NEW_CUSTOMER_PREFIX}{date_s}{src.suffix}"
     shutil.copy2(src, dest)
-    prepare_report_via_excel(dest, date_s, sfalite_territories=sfalite_territories)
+
+    if customer_file is not None:
+        compare_customer_counts(dest, customer_file, stage="before edits")
+
+    deleted = prepare_report_via_excel(
+        dest, date_s, sfalite_territories=sfalite_territories
+    )
     print(f"Saved report: {dest}")
+
+    if customer_file is not None:
+        stage = "after SFALite delete" if deleted else "after date stamp"
+        compare_customer_counts(dest, customer_file, stage=stage)
+
     return dest
 
 
@@ -289,10 +367,15 @@ def main() -> None:
         action="store_true",
         help="Skip New_Customer file copy",
     )
+    parser.add_argument(
+        "--skip-customer-check",
+        action="store_true",
+        help="Skip Customer.xlsx row-count comparison",
+    )
     args = parser.parse_args()
 
     today = date.today()
-    report_day = report_date_for(today)
+    date_s = report_stamp_for(today)
     analysis = LinksAnalysis()
 
     if not args.skip_links:
@@ -306,13 +389,16 @@ def main() -> None:
         return
 
     dest_dir = ensure_local_folder(args.local_base, today)
+    customer_file = None
+    if not args.skip_customer_check:
+        customer_file = find_customer_file(args.report_root, today)
 
     if analysis.mode == "other":
         print(
             "Duplicates without SFALite EXT Dummy -> empty local New_Customer file."
         )
         src = find_local_report(args.local_base)
-        copy_and_prepare_report(src, dest_dir, report_day)
+        copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
         return
 
     if analysis.mode == "sfalite":
@@ -324,14 +410,15 @@ def main() -> None:
         copy_and_prepare_report(
             src,
             dest_dir,
-            report_day,
+            date_s,
+            customer_file=customer_file,
             sfalite_territories=analysis.sfalite_territories,
         )
         return
 
     print("No duplicates -> network New_Customer report.")
     src = find_network_report(args.report_root, today)
-    copy_and_prepare_report(src, dest_dir, report_day)
+    copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
 
 
 if __name__ == "__main__":
