@@ -113,6 +113,24 @@ def names_match(left: object, right: object) -> bool:
     return sorted(a.split()) == sorted(b.split())
 
 
+def description_matches_fio(description: object, fio: object) -> bool:
+    if names_match(description, fio):
+        return True
+    desc = normalize_text(description)
+    name = normalize_text(fio)
+    if not desc or not name:
+        return False
+    if name in desc:
+        return True
+    tokens = name.split()
+    desc_tokens = set(desc.split())
+    return bool(tokens) and all(token in desc_tokens for token in tokens)
+
+
+def territory_match(value: object, territory: str) -> bool:
+    return normalize_text(value) == normalize_text(territory)
+
+
 def _is_com_busy(exc: BaseException) -> bool:
     text = str(exc).casefold()
     return "rejected by callee" in text or "-2147418111" in text
@@ -439,15 +457,25 @@ def ensure_local_folder(local_base: Path, today: date) -> Path:
     return target
 
 
-def _find_header_cell(ws, header: str, scan_rows: int = 30):
+def _used_bounds(ws):
     used = ws.UsedRange
     if used is None:
+        return None
+    start_row = used.Row
+    start_col = used.Column
+    last_row = start_row + used.Rows.Count - 1
+    last_col = start_col + used.Columns.Count - 1
+    return start_row, start_col, last_row, last_col
+
+
+def _find_header_cell(ws, header: str, scan_rows: int = 30):
+    bounds = _used_bounds(ws)
+    if bounds is None:
         return None, None
-    rows = used.Rows.Count
-    cols = used.Columns.Count
-    header_scan = min(rows, scan_rows)
-    for r in range(1, header_scan + 1):
-        for c in range(1, cols + 1):
+    start_row, start_col, last_row, last_col = bounds
+    header_scan = min(last_row, start_row + scan_rows - 1)
+    for r in range(start_row, header_scan + 1):
+        for c in range(start_col, last_col + 1):
             value = ws.Cells(r, c).Value
             if value is None:
                 continue
@@ -512,9 +540,10 @@ def compare_customer_counts(report_path: Path, customer_path: Path, stage: str) 
     print(f"  control: {customer_count}  ({customer_path})")
     if report_count == customer_count:
         print("  OK: Customer row counts match.")
-    else:
-        diff = report_count - customer_count
-        print(f"  MISMATCH: report - control = {diff}")
+        return True
+    diff = report_count - customer_count
+    print(f"  MISMATCH: report - control = {diff}")
+    return False
 
 
 def _find_report_sheet(wb, path: Path):
@@ -579,35 +608,98 @@ def prepare_report_via_excel(
                     raise RuntimeError(
                         f"Column '{BP_TERRITORY_DESCRIPTION_HEADER}' not found in {path}"
                     )
+                _, customer_col = _find_header_cell(ws, CUSTOMER_HEADER)
+                if customer_col is None:
+                    raise RuntimeError(
+                        f"Column '{CUSTOMER_HEADER}' not found in {path}"
+                    )
+                if ws.AutoFilterMode:
+                    ws.AutoFilterMode = False
                 drop_fio = drop_fio or {}
                 fio_deleted = 0
                 for territory, keep_name in keep_fio.items():
                     drops = drop_fio.get(territory, set())
                     print(
-                        f"Filter BP Territory={territory}: keep DESCRIPTION="
+                        f"Deduplicate BP Territory={territory}: keep DESCRIPTION="
                         f"{keep_name!r}, drop {sorted(drops)!r}"
                     )
                     used = ws.UsedRange
                     last_row = used.Row + used.Rows.Count - 1
-                    for row in range(last_row, header_row, -1):
+                    territory_items: list[dict] = []
+                    desc_counts: dict[str, int] = {}
+                    for row in range(header_row + 1, last_row + 1):
                         bp_value = ws.Cells(row, bp_col).Value
-                        if bp_value is None:
-                            continue
-                        if str(bp_value).strip() != territory:
+                        if bp_value is None or not territory_match(bp_value, territory):
                             continue
                         desc = ws.Cells(row, desc_col).Value
-                        if desc is None:
+                        customer = ws.Cells(row, customer_col).Value
+                        desc_s = "" if desc is None else str(desc).strip()
+                        customer_s = "" if customer is None else str(customer).strip()
+                        desc_counts[desc_s] = desc_counts.get(desc_s, 0) + 1
+                        territory_items.append(
+                            {
+                                "row": row,
+                                "customer": customer_s,
+                                "desc": desc_s,
+                            }
+                        )
+                    print(
+                        f"  BP Territory={territory}: {len(territory_items)} row(s)"
+                    )
+                    for desc_s, count in sorted(desc_counts.items()):
+                        print(f"    DESCRIPTION={desc_s!r}: {count}")
+
+                    by_customer: dict[str, list[dict]] = defaultdict(list)
+                    for item in territory_items:
+                        key = item["customer"] or f"__row_{item['row']}"
+                        by_customer[key].append(item)
+
+                    rows_to_delete: list[int] = []
+                    for customer, items in by_customer.items():
+                        if len(items) == 1:
                             continue
-                        desc_s = str(desc).strip()
-                        if names_match(desc_s, keep_name):
-                            continue
-                        if drops and not any(names_match(desc_s, d) for d in drops):
-                            continue
+
+                        keep_item = None
+                        for item in items:
+                            if description_matches_fio(item["desc"], keep_name):
+                                keep_item = item
+                                break
+                        if keep_item is None:
+                            for item in items:
+                                if not any(
+                                    description_matches_fio(item["desc"], drop_name)
+                                    for drop_name in drops
+                                ):
+                                    keep_item = item
+                                    break
+                        if keep_item is None:
+                            keep_item = items[0]
+
+                        print(
+                            f"  duplicate customer={customer!r}: "
+                            f"keep row={keep_item['row']} "
+                            f"DESCRIPTION={keep_item['desc']!r}"
+                        )
+                        for item in items:
+                            if item["row"] == keep_item["row"]:
+                                continue
+                            print(
+                                f"    delete row={item['row']} "
+                                f"DESCRIPTION={item['desc']!r}"
+                            )
+                            rows_to_delete.append(item["row"])
+
+                    rows_to_delete = sorted(set(rows_to_delete), reverse=True)
+                    print(
+                        f"  rows to delete on {territory}: {len(rows_to_delete)} "
+                        f"{rows_to_delete}"
+                    )
+                    for row in rows_to_delete:
                         ws.Rows(row).Delete()
                         fio_deleted += 1
                         deleted += 1
                 print(
-                    f"Sheet '{ws.Name}': deleted {fio_deleted} duplicate FIO row(s)"
+                    f"Sheet '{ws.Name}': deleted {fio_deleted} duplicate territory row(s)"
                 )
 
         ws = wb.ActiveSheet
@@ -647,7 +739,12 @@ def copy_and_prepare_report(
 
     if customer_file is not None:
         stage = "after duplicate cleanup" if deleted else "after date stamp"
-        compare_customer_counts(dest, customer_file, stage=stage)
+        matched = compare_customer_counts(dest, customer_file, stage=stage)
+        if (keep_fio or sfalite_territories) and not matched:
+            raise RuntimeError(
+                "Customer counts differ after cleanup: "
+                "report must match Customer.xlsx"
+            )
 
     return dest
 
