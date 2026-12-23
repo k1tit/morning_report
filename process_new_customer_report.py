@@ -549,75 +549,49 @@ def print_new_customer_quality(report_root: Path, today: date) -> None:
                 print("Quality columns not found in New_Customer.xlsx.")
                 return
 
-            print(f"Sheet: {ws.title}, header row: {header_row_idx}")
             columns = map_quality_headers(tuple(header_row))
-            missing = [name for name in QUALITY_COLUMNS if name not in columns]
-            if missing:
-                print("Missing columns:")
-                for name in missing:
-                    print(f"  - {name}")
-
-            empty_hits: dict[str, list[str]] = {name: [] for name in QUALITY_COLUMNS if name in columns}
-            block_hits: list[str] = []
+            empty_columns: list[str] = []
+            block_found = False
             customer_idx = columns.get(CUSTOMER_HEADER)
 
-            for excel_row, row in enumerate(
-                ws.iter_rows(min_row=header_row_idx + 1, values_only=True),
-                start=header_row_idx + 1,
-            ):
+            for row in ws.iter_rows(min_row=header_row_idx + 1, values_only=True):
                 values = tuple(row)
                 if customer_idx is not None:
                     customer = values[customer_idx] if customer_idx < len(values) else None
                     if is_empty_cell(customer):
                         continue
-                    customer_s = str(customer).strip()
-                else:
-                    if all(is_empty_cell(v) for v in values):
-                        continue
-                    customer_s = ""
-
-                row_label = f"row={excel_row}"
-                if customer_s:
-                    row_label += f" Customer={customer_s}"
+                elif all(is_empty_cell(v) for v in values):
+                    continue
 
                 for name in QUALITY_COLUMNS:
+                    if name in empty_columns:
+                        continue
                     idx = columns.get(name)
                     if idx is None:
                         continue
                     value = values[idx] if idx < len(values) else None
                     if is_empty_cell(value):
-                        empty_hits[name].append(row_label)
+                        empty_columns.append(name)
 
-                for name in BLOCK_COLUMNS:
-                    idx = columns.get(name)
-                    if idx is None:
-                        continue
-                    value = values[idx] if idx < len(values) else None
-                    if is_empty_cell(value):
-                        continue
-                    block = str(value).strip().upper()
-                    if block in BLOCK_VALUES:
-                        block_hits.append(f"{row_label} {name}={block}")
+                if not block_found:
+                    for name in BLOCK_COLUMNS:
+                        idx = columns.get(name)
+                        if idx is None:
+                            continue
+                        value = values[idx] if idx < len(values) else None
+                        if is_empty_cell(value):
+                            continue
+                        if str(value).strip().upper() in BLOCK_VALUES:
+                            block_found = True
+                            break
 
-            print("Empty values:")
-            empty_found = False
-            for name in QUALITY_COLUMNS:
-                hits = empty_hits.get(name)
-                if not hits:
-                    continue
-                empty_found = True
-                print(f"  {name}: {len(hits)}")
-                for hit in hits:
-                    print(f"    {hit}")
-            if not empty_found:
-                print("  none")
-
-            print("Blocks S / S1:")
-            if block_hits:
-                for hit in block_hits:
-                    print(f"  {hit}")
+            if empty_columns:
+                print("Empty values: yes")
+                for name in empty_columns:
+                    print(f"  {name}")
             else:
-                print("  none")
+                print("Empty values: no")
+            print("Blocks S / S1: yes" if block_found else "Blocks S / S1: no")
         finally:
             wb.close()
 
