@@ -23,6 +23,8 @@ CUSTOMER_FILE_NAME = "Customer.xlsx"
 SFALITE_NAME = "SFALite EXT Dummy"
 NEW_CUSTOMER_PREFIX = "New_Customer and Activation_"
 LOCAL_BASE = Path(r"C:\NEW_CUSTOMER_онлайн_________")
+BD_STRUCTURE_NAME = "Russia BD Structure Actual.xlsm"
+BP_TERRITORY_ID_HEADER = "BP territory id"
 
 
 @dataclass
@@ -89,7 +91,96 @@ def duplicate_groups(rows: list[dict]) -> dict[str, list[dict]]:
     return {k: v for k, v in by_territory.items() if len(v) > 1}
 
 
-def classify_and_clean_links(links_file: Path) -> LinksAnalysis:
+def normalize_text(value: object) -> str:
+    return " ".join(str(value).split()).casefold()
+
+
+def load_bd_territory_names(bd_path: Path) -> dict[str, set[str]]:
+    import win32com.client as win32
+
+    if not bd_path.is_file():
+        raise FileNotFoundError(f"BD structure file not found: {bd_path}")
+
+    excel = win32.DispatchEx("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = False
+    excel.ScreenUpdating = False
+    wb = None
+    index: dict[str, set[str]] = defaultdict(set)
+    try:
+        wb = excel.Workbooks.Open(str(bd_path.resolve()), ReadOnly=True)
+        found_header = False
+        for ws in wb.Worksheets:
+            header_row, territory_col = _find_header_cell(ws, BP_TERRITORY_ID_HEADER)
+            if header_row is None or territory_col is None:
+                continue
+            found_header = True
+            used = ws.UsedRange
+            last_row = used.Row + used.Rows.Count - 1
+            last_col = used.Column + used.Columns.Count - 1
+            print(
+                f"BD structure: sheet '{ws.Name}', "
+                f"column '{BP_TERRITORY_ID_HEADER}'"
+            )
+            for row in range(header_row + 1, last_row + 1):
+                territory = ws.Cells(row, territory_col).Value
+                if territory is None:
+                    continue
+                territory_s = str(territory).strip()
+                if not territory_s:
+                    continue
+                key = normalize_text(territory_s)
+                for col in range(1, last_col + 1):
+                    if col == territory_col:
+                        continue
+                    value = ws.Cells(row, col).Value
+                    if value is None:
+                        continue
+                    name = str(value).strip()
+                    if name:
+                        index[key].add(normalize_text(name))
+            break
+        if not found_header:
+            raise RuntimeError(
+                f"Column '{BP_TERRITORY_ID_HEADER}' not found in {bd_path}"
+            )
+    finally:
+        if wb is not None:
+            wb.Close(SaveChanges=False)
+        excel.ScreenUpdating = True
+        excel.Quit()
+    return index
+
+
+def resolve_other_duplicates(
+    territory: str,
+    items: list[dict],
+    bd_index: dict[str, set[str]],
+) -> tuple[list[int], bool]:
+    names_in_bd = bd_index.get(normalize_text(territory), set())
+    print(f"BD lookup Territory={territory}")
+    if not names_in_bd:
+        print("  Territory not found in Russia BD Structure Actual.xlsm")
+        for item in items:
+            print(f"  row={item['row']}  name={item['name']!r}")
+        return [], False
+
+    matched = [i for i in items if normalize_text(i["name"]) in names_in_bd]
+    unmatched = [i for i in items if normalize_text(i["name"]) not in names_in_bd]
+
+    for item in matched:
+        print(f"  keep:   row={item['row']}  name={item['name']!r}")
+    for item in unmatched:
+        print(f"  delete: row={item['row']}  name={item['name']!r}")
+
+    if len(matched) == 1 and unmatched:
+        return [i["row"] for i in unmatched], True
+
+    print("  unresolved: BD structure did not leave exactly one person")
+    return [], False
+
+
+def classify_and_clean_links(links_file: Path, bd_path: Path) -> LinksAnalysis:
     wb = load_workbook(links_file)
     if SHEET_NAME not in wb.sheetnames:
         raise RuntimeError(f"Sheet '{SHEET_NAME}' not found in {links_file}")
@@ -107,6 +198,14 @@ def classify_and_clean_links(links_file: Path) -> LinksAnalysis:
 
     print(f"Found {len(groups)} Territory value(s) with duplicates.")
     to_delete: list[int] = []
+    bd_index: dict[str, set[str]] | None = None
+
+    def ensure_bd_index() -> dict[str, set[str]]:
+        nonlocal bd_index
+        if bd_index is None:
+            print(f"Open BD structure read-only: {bd_path}")
+            bd_index = load_bd_territory_names(bd_path)
+        return bd_index
 
     for territory, items in groups.items():
         sfalite = [i for i in items if i["name"] == SFALITE_NAME]
@@ -120,18 +219,27 @@ def classify_and_clean_links(links_file: Path) -> LinksAnalysis:
                     f"row={item['row']}, name={item['name']}"
                 )
                 to_delete.append(item["row"])
-            if len(others) > 1:
-                analysis.other_dup_territories.add(territory)
-            continue
-
-        if sfalite and not others:
+            leftover = others
+        elif sfalite and not others:
             analysis.sfalite_territories.add(territory)
             continue
+        else:
+            leftover = items
 
-        analysis.other_dup_territories.add(territory)
+        if len(leftover) <= 1:
+            continue
+
         print(f"Non-SFALite duplicate Territory: {territory}")
-        for item in items:
+        for item in leftover:
             print(f"  row={item['row']}  name={item['name']!r}")
+
+        delete_rows, resolved = resolve_other_duplicates(
+            territory, leftover, ensure_bd_index()
+        )
+        if resolved:
+            to_delete.extend(delete_rows)
+        else:
+            analysis.other_dup_territories.add(territory)
 
     if to_delete:
         for row_idx in sorted(set(to_delete), reverse=True):
@@ -204,7 +312,7 @@ def _find_header_cell(ws, header: str, scan_rows: int = 30):
             value = ws.Cells(r, c).Value
             if value is None:
                 continue
-            if str(value).strip() == header:
+            if str(value).strip().casefold() == header.casefold():
                 return r, c
     return None, None
 
@@ -372,6 +480,12 @@ def main() -> None:
         action="store_true",
         help="Skip Customer.xlsx row-count comparison",
     )
+    parser.add_argument(
+        "--bd-structure",
+        type=Path,
+        default=LOCAL_BASE / BD_STRUCTURE_NAME,
+        help="Read-only BD structure workbook used to resolve FIO duplicates",
+    )
     args = parser.parse_args()
 
     today = date.today()
@@ -383,7 +497,7 @@ def main() -> None:
         links_file = links_dir / XLSX_NAME
         if not links_file.is_file():
             raise FileNotFoundError(f"Links file not found: {links_file}")
-        analysis = classify_and_clean_links(links_file)
+        analysis = classify_and_clean_links(links_file, args.bd_structure)
 
     if args.skip_copy:
         return
