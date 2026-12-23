@@ -18,6 +18,7 @@ XLSX_NAME = "1.XLSX"
 SHEET_NAME = "Sheet3"
 TERRITORY_HEADER = "Territory"
 BP_TERRITORY_HEADER = "BP Territory"
+BP_TERRITORY_DESCRIPTION_HEADER = "BP Territory DESCRIPTION"
 CUSTOMER_HEADER = "Customer"
 CUSTOMER_FILE_NAME = "Customer.xlsx"
 SFALITE_NAME = "SFALite EXT Dummy"
@@ -31,11 +32,15 @@ BP_TERRITORY_ID_HEADER = "BP territory id"
 class LinksAnalysis:
     sfalite_territories: set[str] = field(default_factory=set)
     other_dup_territories: set[str] = field(default_factory=set)
+    keep_fio: dict[str, str] = field(default_factory=dict)
+    drop_fio: dict[str, set[str]] = field(default_factory=dict)
 
     @property
     def mode(self) -> str:
         if self.other_dup_territories:
             return "other"
+        if self.keep_fio:
+            return "fio"
         if self.sfalite_territories:
             return "sfalite"
         return "none"
@@ -95,6 +100,16 @@ def normalize_text(value: object) -> str:
     return " ".join(str(value).split()).casefold()
 
 
+def names_match(left: object, right: object) -> bool:
+    a = normalize_text(left)
+    b = normalize_text(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return sorted(a.split()) == sorted(b.split())
+
+
 def load_bd_territory_names(bd_path: Path) -> dict[str, set[str]]:
     import win32com.client as win32
 
@@ -152,21 +167,25 @@ def load_bd_territory_names(bd_path: Path) -> dict[str, set[str]]:
     return index
 
 
+def fio_in_bd(name: str, names_in_bd: set[str]) -> bool:
+    return any(names_match(name, candidate) for candidate in names_in_bd)
+
+
 def resolve_other_duplicates(
     territory: str,
     items: list[dict],
     bd_index: dict[str, set[str]],
-) -> tuple[list[int], bool]:
+) -> tuple[list[int], bool, str | None, set[str]]:
     names_in_bd = bd_index.get(normalize_text(territory), set())
     print(f"BD lookup Territory={territory}")
     if not names_in_bd:
         print("  Territory not found in Russia BD Structure Actual.xlsm")
         for item in items:
             print(f"  row={item['row']}  name={item['name']!r}")
-        return [], False
+        return [], False, None, set()
 
-    matched = [i for i in items if normalize_text(i["name"]) in names_in_bd]
-    unmatched = [i for i in items if normalize_text(i["name"]) not in names_in_bd]
+    matched = [i for i in items if fio_in_bd(i["name"], names_in_bd)]
+    unmatched = [i for i in items if not fio_in_bd(i["name"], names_in_bd)]
 
     for item in matched:
         print(f"  keep:   row={item['row']}  name={item['name']!r}")
@@ -174,10 +193,11 @@ def resolve_other_duplicates(
         print(f"  delete: row={item['row']}  name={item['name']!r}")
 
     if len(matched) == 1 and unmatched:
-        return [i["row"] for i in unmatched], True
+        drop_names = {i["name"] for i in unmatched}
+        return [i["row"] for i in unmatched], True, matched[0]["name"], drop_names
 
     print("  unresolved: BD structure did not leave exactly one person")
-    return [], False
+    return [], False, None, set()
 
 
 def classify_and_clean_links(links_file: Path, bd_path: Path) -> LinksAnalysis:
@@ -233,11 +253,13 @@ def classify_and_clean_links(links_file: Path, bd_path: Path) -> LinksAnalysis:
         for item in leftover:
             print(f"  row={item['row']}  name={item['name']!r}")
 
-        delete_rows, resolved = resolve_other_duplicates(
+        delete_rows, resolved, keep_name, drop_names = resolve_other_duplicates(
             territory, leftover, ensure_bd_index()
         )
-        if resolved:
+        if resolved and keep_name is not None:
             to_delete.extend(delete_rows)
+            analysis.keep_fio[territory] = keep_name
+            analysis.drop_fio[territory] = drop_names
         else:
             analysis.other_dup_territories.add(territory)
 
@@ -378,10 +400,21 @@ def compare_customer_counts(report_path: Path, customer_path: Path, stage: str) 
         print(f"  MISMATCH: report - control = {diff}")
 
 
+def _find_report_sheet(wb, path: Path):
+    for ws in wb.Worksheets:
+        header_row, bp_col = _find_header_cell(ws, BP_TERRITORY_HEADER)
+        if header_row is None or bp_col is None:
+            continue
+        return ws, header_row, bp_col
+    raise RuntimeError(f"Column '{BP_TERRITORY_HEADER}' not found in {path}")
+
+
 def prepare_report_via_excel(
     path: Path,
     date_s: str,
     sfalite_territories: set[str] | None = None,
+    keep_fio: dict[str, str] | None = None,
+    drop_fio: dict[str, set[str]] | None = None,
 ) -> int:
     import win32com.client as win32
 
@@ -394,18 +427,19 @@ def prepare_report_via_excel(
     try:
         wb = excel.Workbooks.Open(str(path.resolve()))
 
-        if sfalite_territories:
-            territories = {t.strip() for t in sfalite_territories}
-            print(
-                f"Filter BP Territory in report for: {', '.join(sorted(territories))}"
-            )
-            for ws in wb.Worksheets:
-                header_row, bp_col = _find_header_cell(ws, BP_TERRITORY_HEADER)
-                if header_row is None or bp_col is None:
-                    continue
-                used = ws.UsedRange
-                last_row = used.Row + used.Rows.Count - 1
-                last_col = used.Column + used.Columns.Count - 1
+        if sfalite_territories or keep_fio:
+            ws, header_row, bp_col = _find_report_sheet(wb, path)
+            used = ws.UsedRange
+            last_row = used.Row + used.Rows.Count - 1
+            last_col = used.Column + used.Columns.Count - 1
+
+            if sfalite_territories:
+                territories = {t.strip() for t in sfalite_territories}
+                print(
+                    f"Filter BP Territory in report for SFALite: "
+                    f"{', '.join(sorted(territories))}"
+                )
+                sfalite_deleted = 0
                 for row in range(last_row, header_row, -1):
                     bp_value = ws.Cells(row, bp_col).Value
                     if bp_value is None:
@@ -415,12 +449,48 @@ def prepare_report_via_excel(
                     if not _row_has_sfalite(ws, row, last_col):
                         continue
                     ws.Rows(row).Delete()
+                    sfalite_deleted += 1
                     deleted += 1
-                print(f"Sheet '{ws.Name}': deleted {deleted} SFALite row(s)")
-                break
-            else:
-                raise RuntimeError(
-                    f"Column '{BP_TERRITORY_HEADER}' not found in {path}"
+                print(f"Sheet '{ws.Name}': deleted {sfalite_deleted} SFALite row(s)")
+                used = ws.UsedRange
+                last_row = used.Row + used.Rows.Count - 1
+                last_col = used.Column + used.Columns.Count - 1
+
+            if keep_fio:
+                _, desc_col = _find_header_cell(ws, BP_TERRITORY_DESCRIPTION_HEADER)
+                if desc_col is None:
+                    raise RuntimeError(
+                        f"Column '{BP_TERRITORY_DESCRIPTION_HEADER}' not found in {path}"
+                    )
+                drop_fio = drop_fio or {}
+                fio_deleted = 0
+                for territory, keep_name in keep_fio.items():
+                    drops = drop_fio.get(territory, set())
+                    print(
+                        f"Filter BP Territory={territory}: keep DESCRIPTION="
+                        f"{keep_name!r}, drop {sorted(drops)!r}"
+                    )
+                    used = ws.UsedRange
+                    last_row = used.Row + used.Rows.Count - 1
+                    for row in range(last_row, header_row, -1):
+                        bp_value = ws.Cells(row, bp_col).Value
+                        if bp_value is None:
+                            continue
+                        if str(bp_value).strip() != territory:
+                            continue
+                        desc = ws.Cells(row, desc_col).Value
+                        if desc is None:
+                            continue
+                        desc_s = str(desc).strip()
+                        if names_match(desc_s, keep_name):
+                            continue
+                        if drops and not any(names_match(desc_s, d) for d in drops):
+                            continue
+                        ws.Rows(row).Delete()
+                        fio_deleted += 1
+                        deleted += 1
+                print(
+                    f"Sheet '{ws.Name}': deleted {fio_deleted} duplicate FIO row(s)"
                 )
 
         ws = wb.ActiveSheet
@@ -440,6 +510,8 @@ def copy_and_prepare_report(
     date_s: str,
     customer_file: Path | None = None,
     sfalite_territories: set[str] | None = None,
+    keep_fio: dict[str, str] | None = None,
+    drop_fio: dict[str, set[str]] | None = None,
 ) -> Path:
     dest = dest_dir / f"{NEW_CUSTOMER_PREFIX}{date_s}{src.suffix}"
     shutil.copy2(src, dest)
@@ -448,12 +520,16 @@ def copy_and_prepare_report(
         compare_customer_counts(dest, customer_file, stage="before edits")
 
     deleted = prepare_report_via_excel(
-        dest, date_s, sfalite_territories=sfalite_territories
+        dest,
+        date_s,
+        sfalite_territories=sfalite_territories,
+        keep_fio=keep_fio,
+        drop_fio=drop_fio,
     )
     print(f"Saved report: {dest}")
 
     if customer_file is not None:
-        stage = "after SFALite delete" if deleted else "after date stamp"
+        stage = "after duplicate cleanup" if deleted else "after date stamp"
         compare_customer_counts(dest, customer_file, stage=stage)
 
     return dest
@@ -509,29 +585,29 @@ def main() -> None:
 
     if analysis.mode == "other":
         print(
-            "Duplicates without SFALite EXT Dummy -> empty local New_Customer file."
+            "Unresolved non-SFALite duplicates -> empty local New_Customer file."
         )
         src = find_local_report(args.local_base)
         copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
         return
 
-    if analysis.mode == "sfalite":
+    src = find_network_report(args.report_root, today)
+    if analysis.keep_fio or analysis.sfalite_territories:
         print(
-            "SFALite duplicates -> network New_Customer, "
-            "drop SFALite rows by BP Territory."
+            "Network New_Customer -> drop duplicate rows by BP Territory / DESCRIPTION."
         )
-        src = find_network_report(args.report_root, today)
         copy_and_prepare_report(
             src,
             dest_dir,
             date_s,
             customer_file=customer_file,
-            sfalite_territories=analysis.sfalite_territories,
+            sfalite_territories=analysis.sfalite_territories or None,
+            keep_fio=analysis.keep_fio or None,
+            drop_fio=analysis.drop_fio or None,
         )
         return
 
     print("No duplicates -> network New_Customer report.")
-    src = find_network_report(args.report_root, today)
     copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
 
 
