@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import tempfile
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date
@@ -24,7 +26,8 @@ CUSTOMER_FILE_NAME = "Customer.xlsx"
 SFALITE_NAME = "SFALite EXT Dummy"
 NEW_CUSTOMER_PREFIX = "New_Customer and Activation_"
 LOCAL_BASE = Path(r"C:\NEW_CUSTOMER_онлайн_________")
-BD_STRUCTURE_NAME = "Russia BD Structure Actual.xlsm"
+BD_STRUCTURE_NAME = "Russia BD Structure Actual.xlsx"
+BD_STRUCTURE_FALLBACK_NAME = "Russia BD Structure Actual.xlsm"
 BP_TERRITORY_ID_HEADER = "BP territory id"
 
 
@@ -110,61 +113,175 @@ def names_match(left: object, right: object) -> bool:
     return sorted(a.split()) == sorted(b.split())
 
 
-def load_bd_territory_names(bd_path: Path) -> dict[str, set[str]]:
+def _is_com_busy(exc: BaseException) -> bool:
+    text = str(exc).casefold()
+    return "rejected by callee" in text or "-2147418111" in text
+
+
+def com_retry(func, attempts: int = 30, delay: float = 0.3):
+    last_exc: BaseException | None = None
+    for _ in range(attempts):
+        try:
+            return func()
+        except Exception as exc:
+            last_exc = exc
+            if not _is_com_busy(exc):
+                raise
+            time.sleep(delay)
+    raise last_exc  # type: ignore[misc]
+
+
+def _as_grid(values) -> list[tuple]:
+    if values is None:
+        return []
+    if not isinstance(values, tuple):
+        return [(values,)]
+    if values and not isinstance(values[0], tuple):
+        return [values]
+    return list(values)
+
+
+def index_bd_rows(rows: list[tuple], sheet_name: str) -> dict[str, set[str]] | None:
+    header_row = None
+    territory_col = None
+    scan = min(len(rows), 30)
+    for r in range(scan):
+        for c, value in enumerate(rows[r]):
+            if value is None:
+                continue
+            if str(value).strip().casefold() == BP_TERRITORY_ID_HEADER.casefold():
+                header_row = r
+                territory_col = c
+                break
+        if territory_col is not None:
+            break
+    if header_row is None or territory_col is None:
+        return None
+
+    print(
+        f"BD structure: sheet '{sheet_name}', "
+        f"column '{BP_TERRITORY_ID_HEADER}'"
+    )
+    index: dict[str, set[str]] = defaultdict(set)
+    for row in rows[header_row + 1 :]:
+        if territory_col >= len(row):
+            continue
+        territory = row[territory_col]
+        if territory is None:
+            continue
+        territory_s = str(territory).strip()
+        if not territory_s:
+            continue
+        key = normalize_text(territory_s)
+        for c, value in enumerate(row):
+            if c == territory_col or value is None:
+                continue
+            name = str(value).strip()
+            if name:
+                index[key].add(name)
+    return index
+
+
+def load_bd_territory_names_openpyxl(bd_path: Path) -> dict[str, set[str]] | None:
+    wb = load_workbook(bd_path, read_only=True, data_only=True)
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            rows = [tuple(row) for row in ws.iter_rows(values_only=True)]
+            index = index_bd_rows(rows, sheet_name)
+            if index is None:
+                continue
+            if index:
+                return index
+            print("BD structure via openpyxl has headers but no cached values.")
+            return None
+        raise RuntimeError(
+            f"Column '{BP_TERRITORY_ID_HEADER}' not found in {bd_path}"
+        )
+    finally:
+        wb.close()
+
+
+def load_bd_territory_names_excel(bd_path: Path) -> dict[str, set[str]]:
     import win32com.client as win32
 
-    if not bd_path.is_file():
-        raise FileNotFoundError(f"BD structure file not found: {bd_path}")
-
     excel = win32.DispatchEx("Excel.Application")
-    excel.Visible = False
-    excel.DisplayAlerts = False
-    excel.ScreenUpdating = False
-    wb = None
-    index: dict[str, set[str]] = defaultdict(set)
+    com_retry(lambda: setattr(excel, "Visible", False))
+    com_retry(lambda: setattr(excel, "DisplayAlerts", False))
+    com_retry(lambda: setattr(excel, "ScreenUpdating", False))
+    com_retry(lambda: setattr(excel, "EnableEvents", False))
+    com_retry(lambda: setattr(excel, "AskToUpdateLinks", False))
     try:
-        wb = excel.Workbooks.Open(str(bd_path.resolve()), ReadOnly=True)
-        found_header = False
-        for ws in wb.Worksheets:
-            header_row, territory_col = _find_header_cell(ws, BP_TERRITORY_ID_HEADER)
-            if header_row is None or territory_col is None:
-                continue
-            found_header = True
-            used = ws.UsedRange
-            last_row = used.Row + used.Rows.Count - 1
-            last_col = used.Column + used.Columns.Count - 1
-            print(
-                f"BD structure: sheet '{ws.Name}', "
-                f"column '{BP_TERRITORY_ID_HEADER}'"
+        excel.AutomationSecurity = 3
+    except Exception:
+        pass
+
+    wb = None
+    try:
+        wb = com_retry(
+            lambda: excel.Workbooks.Open(
+                str(bd_path.resolve()),
+                UpdateLinks=0,
+                ReadOnly=True,
             )
-            for row in range(header_row + 1, last_row + 1):
-                territory = ws.Cells(row, territory_col).Value
-                if territory is None:
-                    continue
-                territory_s = str(territory).strip()
-                if not territory_s:
-                    continue
-                key = normalize_text(territory_s)
-                for col in range(1, last_col + 1):
-                    if col == territory_col:
-                        continue
-                    value = ws.Cells(row, col).Value
-                    if value is None:
-                        continue
-                    name = str(value).strip()
-                    if name:
-                        index[key].add(normalize_text(name))
-            break
-        if not found_header:
-            raise RuntimeError(
-                f"Column '{BP_TERRITORY_ID_HEADER}' not found in {bd_path}"
-            )
+        )
+        for i in range(1, wb.Worksheets.Count + 1):
+            ws = wb.Worksheets(i)
+            used = com_retry(lambda ws=ws: ws.UsedRange.Value)
+            index = index_bd_rows(_as_grid(used), ws.Name)
+            if index is not None:
+                return index
+        raise RuntimeError(
+            f"Column '{BP_TERRITORY_ID_HEADER}' not found in {bd_path}"
+        )
     finally:
         if wb is not None:
-            wb.Close(SaveChanges=False)
-        excel.ScreenUpdating = True
-        excel.Quit()
-    return index
+            try:
+                com_retry(lambda: wb.Close(SaveChanges=False))
+            except Exception:
+                pass
+        try:
+            com_retry(lambda: excel.Quit())
+        except Exception:
+            pass
+
+
+def resolve_bd_structure_path(bd_path: Path) -> Path:
+    if bd_path.is_file():
+        return bd_path
+    alt = bd_path.with_suffix(".xlsm" if bd_path.suffix.lower() == ".xlsx" else ".xlsx")
+    if alt.is_file():
+        print(f"BD structure fallback: {alt}")
+        return alt
+    fallback = bd_path.parent / BD_STRUCTURE_FALLBACK_NAME
+    if fallback.is_file():
+        print(f"BD structure fallback: {fallback}")
+        return fallback
+    raise FileNotFoundError(
+        f"BD structure file not found: {bd_path} "
+        f"(also checked {alt.name} and {BD_STRUCTURE_FALLBACK_NAME})"
+    )
+
+
+def load_bd_territory_names(bd_path: Path) -> dict[str, set[str]]:
+    bd_path = resolve_bd_structure_path(bd_path)
+    print(f"BD structure original stays closed: {bd_path}")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp) / bd_path.name
+        shutil.copy2(bd_path, tmp_path)
+        print(f"BD structure read from temp copy: {tmp_path}")
+
+        try:
+            index = load_bd_territory_names_openpyxl(tmp_path)
+            if index:
+                print("BD structure read via openpyxl from temp copy.")
+                return index
+        except Exception as exc:
+            print(f"openpyxl read failed ({exc}), fallback to Excel COM on temp copy.")
+
+        print("BD structure read via Excel COM from temp copy.")
+        return load_bd_territory_names_excel(tmp_path)
 
 
 def fio_in_bd(name: str, names_in_bd: set[str]) -> bool:
@@ -179,7 +296,7 @@ def resolve_other_duplicates(
     names_in_bd = bd_index.get(normalize_text(territory), set())
     print(f"BD lookup Territory={territory}")
     if not names_in_bd:
-        print("  Territory not found in Russia BD Structure Actual.xlsm")
+        print("  Territory not found in Russia BD Structure Actual")
         for item in items:
             print(f"  row={item['row']}  name={item['name']!r}")
         return [], False, None, set()
@@ -223,7 +340,7 @@ def classify_and_clean_links(links_file: Path, bd_path: Path) -> LinksAnalysis:
     def ensure_bd_index() -> dict[str, set[str]]:
         nonlocal bd_index
         if bd_index is None:
-            print(f"Open BD structure read-only: {bd_path}")
+            print(f"Open BD structure via temp copy: {bd_path}")
             bd_index = load_bd_territory_names(bd_path)
         return bd_index
 
@@ -573,7 +690,9 @@ def main() -> None:
         links_file = links_dir / XLSX_NAME
         if not links_file.is_file():
             raise FileNotFoundError(f"Links file not found: {links_file}")
-        analysis = classify_and_clean_links(links_file, args.bd_structure)
+        analysis = classify_and_clean_links(
+            links_file, resolve_bd_structure_path(args.bd_structure)
+        )
 
     if args.skip_copy:
         return
