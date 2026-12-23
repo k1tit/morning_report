@@ -23,6 +23,43 @@ BP_TERRITORY_HEADER = "BP Territory"
 BP_TERRITORY_DESCRIPTION_HEADER = "BP Territory DESCRIPTION"
 CUSTOMER_HEADER = "Customer"
 CUSTOMER_FILE_NAME = "Customer.xlsx"
+NEW_CUSTOMER_FILE_NAME = "New_Customer.xlsx"
+QUALITY_COLUMNS = [
+    "PostalCode",
+    "Delivery address",
+    "Legal address",
+    "Tax Number 1",
+    "CGrp",
+    "Customer GroupN",
+    "A7",
+    "STCNName",
+    "TRADE NAME",
+    "Trade Name ISCOM_N",
+    "SDst",
+    "Sales DistrictN",
+    "CH_Name_Cust.Hier_Name",
+    "Cust#Hier_Name",
+    "CH_Name_1_Cust.Hier_Name",
+    "Cust#Hier_Name1",
+    "Classification",
+    "PY",
+    "Name2",
+    "PayT",
+    "TofP_Name",
+    "OrBlk",
+    "Block_BlockN",
+    "OrBlk2",
+    "Block_1_BlockN",
+    "Grp4",
+    "CG4N",
+    "TERRID",
+    "DESCRIPTION",
+]
+QUALITY_COLUMN_ALIASES = {
+    "Classification": ["Classification", "Сlassification"],
+}
+BLOCK_COLUMNS = ["OrBlk", "Block_BlockN", "OrBlk2", "Block_1_BlockN"]
+BLOCK_VALUES = {"S", "S1"}
 SFALITE_NAME = "SFALite EXT Dummy"
 NEW_CUSTOMER_PREFIX = "New_Customer and Activation_"
 LOCAL_BASE = Path(r"C:\NEW_CUSTOMER_онлайн_________")
@@ -444,6 +481,147 @@ def find_customer_file(report_root: Path, today: date) -> Path:
     return path
 
 
+def find_new_customer_source(report_root: Path, today: date) -> Path:
+    return today_network_dir(report_root, today) / NEW_CUSTOMER_FILE_NAME
+
+
+def header_key(value: object) -> str:
+    text = str(value).strip()
+    text = text.replace("С", "C").replace("с", "c")
+    return " ".join(text.split()).casefold()
+
+
+def is_empty_cell(value: object) -> bool:
+    if value is None:
+        return True
+    return str(value).strip() == ""
+
+
+def find_quality_sheet(wb):
+    wanted = {header_key(name) for name in QUALITY_COLUMNS}
+    wanted.update(header_key(alias) for aliases in QUALITY_COLUMN_ALIASES.values() for alias in aliases)
+    for sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+        for row_idx, row in enumerate(ws.iter_rows(max_row=30, values_only=True), start=1):
+            keys = {header_key(v) for v in row if v is not None and str(v).strip()}
+            if wanted & keys:
+                return ws, row_idx, row
+    return None, None, None
+
+
+def map_quality_headers(header_row: tuple) -> dict[str, int]:
+    found: dict[str, int] = {}
+    normalized = {}
+    for idx, value in enumerate(header_row):
+        if value is None or str(value).strip() == "":
+            continue
+        normalized[header_key(value)] = idx
+
+    for column in QUALITY_COLUMNS:
+        aliases = QUALITY_COLUMN_ALIASES.get(column, [column])
+        for alias in aliases:
+            idx = normalized.get(header_key(alias))
+            if idx is not None:
+                found[column] = idx
+                break
+    customer_idx = normalized.get(header_key(CUSTOMER_HEADER))
+    if customer_idx is not None:
+        found[CUSTOMER_HEADER] = customer_idx
+    return found
+
+
+def print_new_customer_quality(report_root: Path, today: date) -> None:
+    src = find_new_customer_source(report_root, today)
+    print("")
+    print("=== New_Customer.xlsx quality check ===")
+    print(f"File: {src}")
+    if not src.is_file():
+        print("New_Customer.xlsx not found, quality check skipped.")
+        return
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp) / src.name
+        shutil.copy2(src, tmp_path)
+        wb = load_workbook(tmp_path, read_only=True, data_only=True)
+        try:
+            ws, header_row_idx, header_row = find_quality_sheet(wb)
+            if ws is None or header_row_idx is None or header_row is None:
+                print("Quality columns not found in New_Customer.xlsx.")
+                return
+
+            print(f"Sheet: {ws.title}, header row: {header_row_idx}")
+            columns = map_quality_headers(tuple(header_row))
+            missing = [name for name in QUALITY_COLUMNS if name not in columns]
+            if missing:
+                print("Missing columns:")
+                for name in missing:
+                    print(f"  - {name}")
+
+            empty_hits: dict[str, list[str]] = {name: [] for name in QUALITY_COLUMNS if name in columns}
+            block_hits: list[str] = []
+            customer_idx = columns.get(CUSTOMER_HEADER)
+
+            for excel_row, row in enumerate(
+                ws.iter_rows(min_row=header_row_idx + 1, values_only=True),
+                start=header_row_idx + 1,
+            ):
+                values = tuple(row)
+                if customer_idx is not None:
+                    customer = values[customer_idx] if customer_idx < len(values) else None
+                    if is_empty_cell(customer):
+                        continue
+                    customer_s = str(customer).strip()
+                else:
+                    if all(is_empty_cell(v) for v in values):
+                        continue
+                    customer_s = ""
+
+                row_label = f"row={excel_row}"
+                if customer_s:
+                    row_label += f" Customer={customer_s}"
+
+                for name in QUALITY_COLUMNS:
+                    idx = columns.get(name)
+                    if idx is None:
+                        continue
+                    value = values[idx] if idx < len(values) else None
+                    if is_empty_cell(value):
+                        empty_hits[name].append(row_label)
+
+                for name in BLOCK_COLUMNS:
+                    idx = columns.get(name)
+                    if idx is None:
+                        continue
+                    value = values[idx] if idx < len(values) else None
+                    if is_empty_cell(value):
+                        continue
+                    block = str(value).strip().upper()
+                    if block in BLOCK_VALUES:
+                        block_hits.append(f"{row_label} {name}={block}")
+
+            print("Empty values:")
+            empty_found = False
+            for name in QUALITY_COLUMNS:
+                hits = empty_hits.get(name)
+                if not hits:
+                    continue
+                empty_found = True
+                print(f"  {name}: {len(hits)}")
+                for hit in hits:
+                    print(f"    {hit}")
+            if not empty_found:
+                print("  none")
+
+            print("Blocks S / S1:")
+            if block_hits:
+                for hit in block_hits:
+                    print(f"  {hit}")
+            else:
+                print("  none")
+        finally:
+            wb.close()
+
+
 def find_local_report(local_base: Path) -> Path:
     return pick_new_customer_file(local_base)
 
@@ -791,40 +969,38 @@ def main() -> None:
             links_file, resolve_bd_structure_path(args.bd_structure)
         )
 
-    if args.skip_copy:
-        return
+    if not args.skip_copy:
+        dest_dir = ensure_local_folder(args.local_base, today)
+        customer_file = None
+        if not args.skip_customer_check:
+            customer_file = find_customer_file(args.report_root, today)
 
-    dest_dir = ensure_local_folder(args.local_base, today)
-    customer_file = None
-    if not args.skip_customer_check:
-        customer_file = find_customer_file(args.report_root, today)
+        if analysis.mode == "other":
+            print(
+                "Unresolved non-SFALite duplicates -> empty local New_Customer file."
+            )
+            src = find_local_report(args.local_base)
+            copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
+        else:
+            src = find_network_report(args.report_root, today)
+            if analysis.keep_fio or analysis.sfalite_territories:
+                print(
+                    "Network New_Customer -> drop duplicate rows by BP Territory / DESCRIPTION."
+                )
+                copy_and_prepare_report(
+                    src,
+                    dest_dir,
+                    date_s,
+                    customer_file=customer_file,
+                    sfalite_territories=analysis.sfalite_territories or None,
+                    keep_fio=analysis.keep_fio or None,
+                    drop_fio=analysis.drop_fio or None,
+                )
+            else:
+                print("No duplicates -> network New_Customer report.")
+                copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
 
-    if analysis.mode == "other":
-        print(
-            "Unresolved non-SFALite duplicates -> empty local New_Customer file."
-        )
-        src = find_local_report(args.local_base)
-        copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
-        return
-
-    src = find_network_report(args.report_root, today)
-    if analysis.keep_fio or analysis.sfalite_territories:
-        print(
-            "Network New_Customer -> drop duplicate rows by BP Territory / DESCRIPTION."
-        )
-        copy_and_prepare_report(
-            src,
-            dest_dir,
-            date_s,
-            customer_file=customer_file,
-            sfalite_territories=analysis.sfalite_territories or None,
-            keep_fio=analysis.keep_fio or None,
-            drop_fio=analysis.drop_fio or None,
-        )
-        return
-
-    print("No duplicates -> network New_Customer report.")
-    copy_and_prepare_report(src, dest_dir, date_s, customer_file=customer_file)
+    print_new_customer_quality(args.report_root, today)
 
 
 if __name__ == "__main__":
