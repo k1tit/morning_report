@@ -41,7 +41,7 @@ QUALITY_COLUMNS = [
     "Cust#Hier_Name",
     "CH_Name_1_Cust.Hier_Name",
     "Cust#Hier_Name1",
-    "Classification",
+    "Сlassification",
     "PY",
     "Name2",
     "PayT",
@@ -56,7 +56,7 @@ QUALITY_COLUMNS = [
     "DESCRIPTION",
 ]
 QUALITY_COLUMN_ALIASES = {
-    "Classification": ["Classification", "Сlassification"],
+    "Сlassification": ["Сlassification", "Classification"],
 }
 BLOCK_COLUMNS = ["OrBlk", "Block_BlockN", "OrBlk2", "Block_1_BlockN"]
 BLOCK_VALUES = {"S", "S1"}
@@ -497,16 +497,26 @@ def is_empty_cell(value: object) -> bool:
     return str(value).strip() == ""
 
 
+def quality_header_keys() -> set[str]:
+    keys = {header_key(name) for name in QUALITY_COLUMNS}
+    for aliases in QUALITY_COLUMN_ALIASES.values():
+        keys.update(header_key(alias) for alias in aliases)
+    return keys
+
+
 def find_quality_sheet(wb):
-    wanted = {header_key(name) for name in QUALITY_COLUMNS}
-    wanted.update(header_key(alias) for aliases in QUALITY_COLUMN_ALIASES.values() for alias in aliases)
+    wanted = quality_header_keys()
+    best = (0, None, None, None)
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
         for row_idx, row in enumerate(ws.iter_rows(max_row=30, values_only=True), start=1):
             keys = {header_key(v) for v in row if v is not None and str(v).strip()}
-            if wanted & keys:
-                return ws, row_idx, row
-    return None, None, None
+            score = len(wanted & keys)
+            if score > best[0]:
+                best = (score, ws, row_idx, row)
+    if best[0] == 0:
+        return None, None, None
+    return best[1], best[2], best[3]
 
 
 def map_quality_headers(header_row: tuple) -> dict[str, int]:
